@@ -362,8 +362,18 @@ def resolve_dds_sources(
         try:
             mod_list = organizer.modList()
             origins = order_origins_for_preview(organizer.getFileOrigins(virtual_path))
+            if hasattr(mod_list,'priority'):
+                def rank(name):
+                    try:
+                        return mod_list.priority(name)
+                    except Exception:
+                        return -1
+                origins.sort(key=rank,reverse=True)
             for mod_name in origins:
-                mod = mod_list.getMod(mod_name)
+                try:
+                    mod = mod_list.getMod(mod_name)
+                except Exception:
+                    continue
                 if not mod:
                     continue
                 loose = _loose_provider(mod_list, mod_name, mod, virtual_path)
@@ -386,6 +396,20 @@ def resolve_dds_sources(
         if include_archives:
             for archive_path in _archive_paths_from_game(organizer):
                 _add_archive_provider(providers, GAME_DATA_OWNER, GAME_DATA_OWNER, virtual_path, archive_path, True)
+
+    # MO2 may represent unmanaged Data and Overwrite outside its regular mod list.
+    if organizer is not None and virtual_path and not os.path.isabs(virtual_path) and '..' not in virtual_path.split('/'):
+        candidates = [(GAME_DATA_OWNER, _game_data_path(organizer))]
+        if hasattr(organizer,'overwritePath'):
+            candidates.append(('Overwrite', _path_from_qdirish(organizer.overwritePath())))
+        for owner,root in candidates:
+            if not root:
+                continue
+            candidate = root/virtual_path
+            if candidate.is_file():
+                copy = DdsSourceProvider(owner,virtual_path,'loose',owner,str(candidate),is_game=True)
+                if not _has_provider(providers,copy):
+                    providers.insert(0 if owner=='Overwrite' else len(providers),copy)
 
     current_index = 0
     if file_data:
@@ -436,3 +460,7 @@ __all__ = [
     "resolve_dds_sources",
     "virtual_path_for",
 ]
+
+
+def createPlugins():
+    return []

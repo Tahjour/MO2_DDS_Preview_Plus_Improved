@@ -26,7 +26,14 @@ from dds_sources import (
     resolve_dds_sources,
 )
 
-if "mobase" not in sys.modules:
+from dds_plus.gl import Resources
+from dds_plus.service import service
+from dds_plus.ui import MeshPanel, button, rename, explore
+from pathlib import Path
+
+try:
+    import mobase
+except ImportError:
     import mock_mobase as mobase
 
 vertexShader2D = """
@@ -239,20 +246,12 @@ class DDSWidget(QOpenGLWidget):
         # Enable mouse tracking for panning
         self.setMouseTracking(True)
 
-        # Подключаем cleanup к destroyed виджета
-        self.destroyed.connect(self.cleanup)
-
+        self._resources = None
         if debugContext:
             format = QSurfaceFormat()
             format.setOption(QSurfaceFormat.FormatOption.DebugContext)
             self.setFormat(format)
             self.logger = QOpenGLDebugLogger(self)
-
-    def __del__(self):
-        pass
-
-    def __dtor__(self):
-        pass
 
     def viewState(self):
         return {
@@ -353,6 +352,18 @@ class DDSWidget(QOpenGLWidget):
         self.viewMatrix.scale(self.zoom, self.zoom, 1.0)
 
     def initializeGL(self):
+        self._resources = Resources(self)
+        try:
+            self._initialize()
+        except Exception as exc:
+            print('DDS initialization failed:',exc)
+            self.clean = True
+        finally:
+            self._resources.capture(self)
+            if self.clean:
+                self._resources.release()
+
+    def _initialize(self):
         if self.logger:
             self.logger.initialize()
             self.logger.messageLogged.connect(
@@ -411,6 +422,8 @@ class DDSWidget(QOpenGLWidget):
         self._updateViewMatrix()
 
     def resizeGL(self, w, h):
+        if self.clean or not w or not h or not self.texture:
+            return
         aspectRatioTex = self.texture.width() / self.texture.height() if self.texture else 1.0
         aspectRatioWidget = w / h
         ratioRatio = aspectRatioTex / aspectRatioWidget
@@ -420,6 +433,8 @@ class DDSWidget(QOpenGLWidget):
         self.program.release()
 
     def paintGL(self):
+        if self.clean or not self.texture:
+            return
         gl = QOpenGLVersionFunctionsFactory.get(glVersionProfile)
         vaoBinder = QOpenGLVertexArrayObject.Binder(self.vao)
 
@@ -455,82 +470,8 @@ class DDSWidget(QOpenGLWidget):
         self.program.release()
 
     def cleanup(self):
-        """Properly clean up OpenGL resources"""
-        if self.clean:
-            return  # Already cleaned up
-            
-        self.clean = True  # Mark as cleaned immediately to prevent re-entry
-        
-        try:
-            context = self.context()
-            if context and context.isValid():
-                try:
-                    self.makeCurrent()
-                except RuntimeError as e:
-                    print(f"DEBUG: Failed to make context current: {str(e)}")
-                    # Drop references to prevent Qt from attempting to destroy them later
-                    self.program = None
-                    self.transparecyProgram = None
-                    self.texture = None
-                    self.vbo = None
-                    self.vao = None
-                    return
-
-                # Release shader programs
-                if hasattr(self, 'program') and self.program:
-                    try:
-                        self.program.release()
-                    except:
-                        pass
-                    self.program = None
-
-                if hasattr(self, 'transparecyProgram') and self.transparecyProgram:
-                    try:
-                        self.transparecyProgram.release()
-                    except:
-                        pass
-                    self.transparecyProgram = None
-
-                # Release texture with explicit context check
-                if hasattr(self, 'texture') and self.texture:
-                    try:
-                        if self.context() and self.context().isValid():
-                            self.texture.destroy()
-                    except (RuntimeError, AttributeError) as e:
-                        print(f"DEBUG: Failed to destroy texture: {str(e)}")
-                    finally:
-                        self.texture = None
-
-                # Release VBO
-                if hasattr(self, 'vbo') and self.vbo:
-                    try:
-                        self.vbo.destroy()
-                    except:
-                        pass
-                    self.vbo = None
-
-                # Release VAO
-                if hasattr(self, 'vao') and self.vao:
-                    try:
-                        self.vao.destroy()
-                    except:
-                        pass
-                    self.vao = None
-
-                try:
-                    self.doneCurrent()
-                except:
-                    pass
-            else:
-                print("DEBUG: OpenGL context is invalid or unavailable, skipping GPU resource cleanup")
-                # Drop references to prevent Qt from attempting to destroy them later
-                self.program = None
-                self.transparecyProgram = None
-                self.texture = None
-                self.vbo = None
-                self.vao = None
-        except (RuntimeError, SystemError, AttributeError) as e:
-            print(f"DEBUG: Error during cleanup: {str(e)}")
+        if self._resources:
+            self._resources.release()
 
     def tr(self, str):
         return QCoreApplication.translate("DDSWidget", str)
@@ -665,6 +606,14 @@ class DdsPreviewPane(QWidget):
         self.next_button.clicked.connect(lambda: self.selectRelativeProvider(1))
         header.addWidget(self.next_button)
 
+        self.title_label.setText("Texture:")
+        header.setStretch(0,0)
+        self.source_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.source_combo.setMinimumContentsLength(10)
+        self.hide_copies = button(header,"Hide Other Copies",lambda:self.files(False))
+        self.unhide = button(header,"Unhide",lambda:self.files(True))
+        self.reveal = button(header,"Folder",self.explore)
+        self.reveal.setToolTip("Open in Explorer")
         layout.addLayout(header)
 
         self.location_label = QLabel("")
@@ -683,7 +632,7 @@ class DdsPreviewPane(QWidget):
         self.info_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.info_label)
 
-    def setSources(self, sources: DdsSourceSet, index: int = 0):
+    def setSources(self, sources: DdsSourceSet, index: int = 0, load=True):
         self.sources = sources
         if sources.providers:
             self.current_index = max(0, min(index, len(sources.providers) - 1))
@@ -699,10 +648,15 @@ class DdsPreviewPane(QWidget):
             elif provider.source_kind == "memory":
                 suffix = " (Archive Preview)"
             self.source_combo.addItem(provider.display_name + suffix)
+            self.source_combo.setItemData(self.source_combo.count()-1,provider.location_text,Qt.ItemDataRole.ToolTipRole)
         self.source_combo.setCurrentIndex(self.current_index if sources.providers else -1)
         self._loading = False
         self._updateSourceControls()
-        self._loadCurrentProvider()
+        if load:
+            self._loadCurrentProvider()
+        else:
+            self.cleanup()
+        self.updateActions()
 
     def currentProvider(self):
         if 0 <= self.current_index < len(self.sources.providers):
@@ -744,7 +698,9 @@ class DdsPreviewPane(QWidget):
         view_state = self.currentViewState()
         self.current_index = index
         if self.source_combo.currentIndex() != index:
+            self.source_combo.blockSignals(True)
             self.source_combo.setCurrentIndex(index)
+            self.source_combo.blockSignals(False)
         self._loadCurrentProvider(view_state)
         self.providerChanged.emit()
 
@@ -757,8 +713,9 @@ class DdsPreviewPane(QWidget):
             self._updateSourceControls()
             return
 
-        self.title_label.setText(provider.filename)
-        self.location_label.setText(provider.location_text)
+        self.title_label.setToolTip(provider.filename)
+        self.location_label.setToolTip(provider.location_text)
+        self.location_label.setText(provider.virtual_path)
 
         try:
             dds_file = self._loadDdsFile(provider)
@@ -793,12 +750,37 @@ class DdsPreviewPane(QWidget):
                     old.cleanup()
             except Exception:
                 pass
-            old.setParent(None)
+            old.hide()
             old.deleteLater()
 
         self.current_widget = widget
         if widget is not None:
             self.view_layout.addWidget(widget)
+
+    def eligible(self, restore):
+        current = self.currentProvider()
+        if not current:
+            return []
+        if restore:
+            return [(name,str(Path(root)/(current.virtual_path+'.mohidden'))) for name,root in
+                    getattr(self.viewer.index,'hidden_roots',{}).get(current.virtual_path,[])]
+        return [(p.owner,p.physical_path) for p in self.sources.providers
+                if p is not current and p.is_manageable_loose_file]
+
+    def updateActions(self):
+        p = self.currentProvider()
+        self.reveal.setEnabled(bool(p and p.source_kind!='memory'))
+        self.hide_copies.setEnabled(bool(self.eligible(False)))
+        self.unhide.setEnabled(bool(self.eligible(True)))
+
+    def explore(self):
+        p = self.currentProvider()
+        if p:
+            explore(p.archive_path or p.physical_path)
+
+    def files(self, restore):
+        if rename(self,self.viewer.organizer,self.eligible(restore),restore):
+            self.viewer.refreshSources()
 
     def _updateSourceControls(self):
         count = len(self.sources.providers)
@@ -1022,30 +1004,6 @@ class DdsManageFilesDialog(QDialog):
         return QCoreApplication.translate("DdsManageFilesDialog", str_)
 
 
-class DdsSourceResolveWorker(QThread):
-    resolved = pyqtSignal(object, int)
-    failed = pyqtSignal(str, int)
-
-    def __init__(self, organizer, file_name: str, file_data: bytes, generation: int, parent=None):
-        super().__init__(parent)
-        self.organizer = organizer
-        self.file_name = file_name
-        self.file_data = file_data or b""
-        self.generation = generation
-
-    def run(self):
-        try:
-            sources = resolve_dds_sources(
-                self.organizer,
-                self.file_name,
-                self.file_data,
-                include_archives=True,
-            )
-            self.resolved.emit(sources, self.generation)
-        except Exception as e:
-            self.failed.emit(str(e), self.generation)
-
-
 class DdsPreviewWidget(QWidget):
     SETTINGS_ORG = "xAI"
     SETTINGS_APP = "DDSPreview"
@@ -1065,13 +1023,13 @@ class DdsPreviewWidget(QWidget):
         self.settings = QSettings(self.SETTINGS_ORG, self.SETTINGS_APP)
         self._syncing = False
         self._chrome_guard = PreviewDialogChromeGuard(self)
-        self._archive_worker = None
+        self.index = service(organizer)
         self._source_generation = 0
         self._base_footer_text = self.tr(
             "Use mouse wheel to zoom, right/middle button + drag to pan, double-click to reset."
         )
 
-        self.setMinimumWidth(900)
+        self.setMinimumWidth(760)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(6)
@@ -1093,11 +1051,8 @@ class DdsPreviewWidget(QWidget):
 
         self.sync_check = QCheckBox(self.tr("Sync Cameras"))
         self.sync_check.setChecked(True)
+        self.sync_check.toggled.connect(self._syncNow)
         toolbar.addWidget(self.sync_check)
-
-        self.find_refs_button = QPushButton(self.tr("Find NIF References"))
-        self.find_refs_button.clicked.connect(self.findNifReferences)
-        toolbar.addWidget(self.find_refs_button)
 
         self.manage_button = QPushButton(self.tr("Manage Files..."))
         self.manage_button.clicked.connect(self.manageFiles)
@@ -1116,6 +1071,7 @@ class DdsPreviewWidget(QWidget):
         self.background_button.clicked.connect(self.pickBackgroundColour)
         toolbar.addWidget(self.background_button)
 
+        layout.addWidget(QLabel(self.sources.current_provider().filename if self.sources.providers else "DDS"))
         layout.addLayout(toolbar)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -1144,6 +1100,11 @@ class DdsPreviewWidget(QWidget):
         self.left_pane.viewChanged.connect(lambda state: self._onPaneViewChanged(self.left_pane, self.right_pane, state))
         self.right_pane.viewChanged.connect(lambda state: self._onPaneViewChanged(self.right_pane, self.left_pane, state))
 
+        self.index.sources.connect(self._received)
+        self.panels = [MeshPanel(pane,self) for pane in (self.left_pane,self.right_pane)]
+        for pane in (self.left_pane,self.right_pane):
+            pane.viewer = self
+            pane.providerChanged.connect(pane.updateActions)
         self._loadPanes()
         self._startArchiveResolve()
         self.destroyed.connect(self._onDestroyed)
@@ -1155,6 +1116,10 @@ class DdsPreviewWidget(QWidget):
     def closeEvent(self, event):
         self._onDestroyed()
         super().closeEvent(event)
+
+    def _syncNow(self, enabled):
+        if enabled:
+            self.right_pane.setViewState(self.left_pane.currentViewState())
 
     def resetCameras(self):
         if self.split_check.isChecked():
@@ -1172,48 +1137,14 @@ class DdsPreviewWidget(QWidget):
             self.split_check.blockSignals(False)
         if split_available:
             self.settings.setValue(self.SPLIT_KEY, enabled)
+        if enabled and self.right_pane.current_widget is None:
+            self.right_pane._loadCurrentProvider()
         self.right_pane.setVisible(enabled)
         self.sync_check.setVisible(enabled)
         self.reset_button.setText(self.tr("Reset Cameras" if enabled else "Reset Camera"))
-        if enabled and isinstance(self.left_pane.current_widget, DDSWidget):
+        if enabled and self.sync_check.isChecked() and isinstance(self.left_pane.current_widget, DDSWidget):
             self.right_pane.setViewState(self.left_pane.currentViewState())
         self._restoreSplitterSizes()
-
-    def findNifReferences(self):
-        provider = self.left_pane.currentProvider() or self.sources.current_provider()
-        query = ""
-        if provider is not None:
-            query = normalize_data_path(provider.virtual_path or provider.filename)
-        else:
-            query = normalize_data_path(self.sources.virtual_path or self.file_name)
-
-        app = QApplication.instance()
-        bridge = getattr(app, "ump_find_nif_references", None) if app else None
-        if not callable(bridge):
-            bridge = self._findLiveUmpBridge()
-        if not callable(bridge):
-            if self._driveUmpSearchUi(query):
-                return
-            QMessageBox.information(
-                self,
-                self.tr("UMP Required"),
-                self.tr("Find NIF References requires Ultimate Mod Panel to be installed and enabled."),
-            )
-            return
-
-        try:
-            handled = bool(bridge(query))
-        except Exception as e:
-            QMessageBox.warning(self, self.tr("UMP Error"), self.tr(f"UMP could not start the search:\n{str(e)}"))
-            return
-
-        if not handled:
-            if not self._driveUmpSearchUi(query):
-                QMessageBox.information(
-                    self,
-                    self.tr("UMP Unavailable"),
-                    self.tr("UMP is enabled, but its NIF <-> DDS search tab is unavailable."),
-                )
 
     def manageFiles(self):
         dialog = DdsManageFilesDialog(self.organizer, self.sources, self)
@@ -1232,7 +1163,7 @@ class DdsPreviewWidget(QWidget):
         if len(self.sources.providers) < 2:
             self.split_check.setChecked(False)
         self._loadPanes()
-        self._startArchiveResolve()
+        self._startArchiveResolve(True)
 
     def pickBackgroundColour(self):
         newColour = QColorDialog.getColor(
@@ -1267,11 +1198,11 @@ class DdsPreviewWidget(QWidget):
         self.left_pane.setSources(self.sources, current)
 
         compare = self._indexForProviderKey(right_key)
-        if compare < 0:
+        if compare < 0 or (compare == current and self.left_pane.currentProvider() and self.left_pane.currentProvider().source_kind=='bsa'):
             compare = 0
             if len(self.sources.providers) > 1:
                 compare = 1 if current == 0 else 0
-        self.right_pane.setSources(self.sources, compare)
+        self.right_pane.setSources(self.sources, compare, self.split_check.isChecked())
         self.setSplitPreview(self.split_check.isChecked())
 
     def _updatePanes(self):
@@ -1318,48 +1249,37 @@ class DdsPreviewWidget(QWidget):
                 return index
         return -1
 
-    def _startArchiveResolve(self):
-        if self.organizer is None:
-            return
-        if not (self.file_name or self.file_data):
-            return
-        if self._archive_worker is not None and self._archive_worker.isRunning():
-            return
+    def _startArchiveResolve(self, force=False):
+        self.footer.setText(self._base_footer_text + "  ·  Checking archives…")
+        try:
+            self._source_generation = self.index.request(self.sources.virtual_path,
+                self.sources.providers,force)
+        except Exception as exc:
+            self.footer.setText(f"Mesh index unavailable: {exc}")
 
-        self._source_generation += 1
-        generation = self._source_generation
-        worker = DdsSourceResolveWorker(
-            self.organizer,
-            self.file_name,
-            self.file_data,
-            generation,
-            None,
-        )
-        self._archive_worker = worker
-        app = QApplication.instance()
-        if app is not None:
-            keepers = getattr(app, "_dds_preview_source_workers", [])
-            keepers.append(worker)
-            setattr(app, "_dds_preview_source_workers", keepers)
-
-            def release_worker():
-                try:
-                    keepers.remove(worker)
-                except ValueError:
-                    pass
-
-            worker.finished.connect(release_worker)
-        self.footer.setText(self._base_footer_text + " " + self.tr("Loading BSA sources..."))
-        worker.resolved.connect(self._onArchiveSourcesResolved)
-        worker.failed.connect(self._onArchiveSourcesFailed)
-        worker.finished.connect(worker.deleteLater)
-        worker.start()
+    def _received(self, generation, providers, error):
+        if self._source_generation != generation:
+            return
+        self.left_pane.updateActions()
+        self.right_pane.updateActions()
+        if error:
+            self.footer.setText(error)
+            return
+        if self.file_data:
+            matches = [p for p in providers if p.source_kind=='bsa' and p.data==self.file_data]
+            if len(matches)==1:
+                providers = [p for p in providers if p.source_kind!='memory']
+        if providers == self.sources.providers:
+            self.footer.setText(self._base_footer_text)
+            return
+        current = providers.index(matches[0]) if self.file_data and len(matches)==1 else 0
+        self._onArchiveSourcesResolved(DdsSourceSet(providers,self.sources.virtual_path,current),generation)
 
     def _onArchiveSourcesResolved(self, source_set: DdsSourceSet, generation: int):
         if generation != self._source_generation:
             return
         left_key = self._providerKey(self.left_pane.currentProvider())
-        right_key = self._providerKey(self.right_pane.currentProvider())
+        right_key = self._providerKey(self.right_pane.currentProvider()) if len(self.sources.providers)>1 else None
         left_state = self.left_pane.currentViewState()
         right_state = self.right_pane.currentViewState()
         split_was_enabled = self.split_check.isChecked() or bool(
@@ -1377,81 +1297,6 @@ class DdsPreviewWidget(QWidget):
         if self.split_check.isChecked():
             self.right_pane.setViewState(right_state, emit_signal=False)
         self.footer.setText(self._base_footer_text)
-        self._archive_worker = None
-
-    def _onArchiveSourcesFailed(self, message: str, generation: int):
-        if generation != self._source_generation:
-            return
-        self.footer.setText(self._base_footer_text + " " + self.tr(f"BSA source scan failed: {message}"))
-        self._archive_worker = None
-
-    def _findLiveUmpBridge(self):
-        app = QApplication.instance()
-        if app is None:
-            return None
-        seen = set()
-        for widget in QApplication.allWidgets():
-            objects = [widget]
-            try:
-                objects.extend(widget.findChildren(QWidget))
-            except Exception:
-                pass
-            for obj in objects:
-                marker = id(obj)
-                if marker in seen:
-                    continue
-                seen.add(marker)
-                bridge = getattr(obj, "find_nif_references", None)
-                if callable(bridge):
-                    return bridge
-        return None
-
-    def _driveUmpSearchUi(self, query: str) -> bool:
-        app = QApplication.instance()
-        if app is None:
-            return False
-        for tab_widget in QApplication.allWidgets():
-            if not isinstance(tab_widget, QTabWidget):
-                continue
-            for index in range(tab_widget.count()):
-                title = tab_widget.tabText(index).lower().replace("&", "")
-                if "nif" not in title or "dds" not in title:
-                    continue
-                tab_widget.setCurrentIndex(index)
-                page = tab_widget.widget(index)
-                target = page.widget() if isinstance(page, QScrollArea) and page.widget() else page
-                if self._populateUmpSearchPage(target, query):
-                    window = tab_widget.window()
-                    if window:
-                        window.show()
-                        window.raise_()
-                        window.activateWindow()
-                    return True
-        return False
-
-    def _populateUmpSearchPage(self, target, query: str) -> bool:
-        if target is None:
-            return False
-
-        for radio in target.findChildren(QRadioButton):
-            text = radio.text().lower().replace(" ", "")
-            if "dds" in text and "nif" in text and text.find("dds") < text.find("nif"):
-                radio.setChecked(True)
-                break
-
-        inputs = [line for line in target.findChildren(QLineEdit) if line.isEnabled()]
-        if not inputs:
-            return False
-        search_input = inputs[0]
-        search_input.setText(query)
-        search_input.setFocus()
-        search_input.selectAll()
-
-        for button in target.findChildren(QPushButton):
-            if "search" in button.text().lower() and button.isEnabled():
-                button.click()
-                return True
-        return True
 
     def _logGlErrors(self):
         try:
@@ -1469,13 +1314,7 @@ class DdsPreviewWidget(QWidget):
             self.right_pane.cleanup()
         except Exception:
             pass
-        if self._archive_worker is not None:
-            try:
-                self._archive_worker.resolved.disconnect(self._onArchiveSourcesResolved)
-                self._archive_worker.failed.disconnect(self._onArchiveSourcesFailed)
-            except Exception:
-                pass
-            self._archive_worker = None
+        self._source_generation = -1
         self._chrome_guard.restore()
 
     def tr(self, str_):
@@ -1490,24 +1329,14 @@ class DDSPreview(mobase.IPluginPreview):
         self.channelManager = None
         self.active_widgets = []
 
-    def __del__(self):
-        self._cleanupWidgets()
+    # MO2 owns returned preview widgets.
     
-    def _cleanupWidgets(self):
-        for widget_ref in self.active_widgets[:]:
-            widget = widget_ref() if isinstance(widget_ref, weakref.ref) else widget_ref
-            if widget is not None:
-                try:
-                    if isinstance(widget, DDSWidget) and not widget.clean:
-                        widget.cleanup()
-                    widget.deleteLater()
-                except (RuntimeError, SystemError, AttributeError) as e:
-                    print(f"DEBUG: Error cleaning up widget: {str(e)}")
-        self.active_widgets.clear()
-
     def init(self, organizer):
         print(f"DEBUG: Initializing plugin, organizer = {organizer}")
         self.__organizer = organizer
+        QApplication.instance().dds_plus_preview = self
+        if hasattr(organizer,'onUserInterfaceInitialized'):
+            organizer.onUserInterfaceInitialized(self._uiReady)
         savedColour = QColor(
             self.pluginSetting("background r"),
             self.pluginSetting("background g"),
@@ -1527,6 +1356,10 @@ class DDSPreview(mobase.IPluginPreview):
             handlers["dds"] = self
             setattr(app, "ump_preview_file_handlers", handlers)
         return True
+
+    def _uiReady(self, main):
+        from dds_plus.compact import FiletreeWatch
+        self._filetree = FiletreeWatch(main,self,DDSWidget,DDSFile,self.__organizer)
 
     def pluginSetting(self, name):
         return self.__organizer.pluginSetting(self.name(), name)

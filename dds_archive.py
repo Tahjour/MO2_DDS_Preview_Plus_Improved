@@ -7,6 +7,7 @@ import struct
 import threading
 import zlib
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Optional
 
@@ -45,6 +46,10 @@ class BsaIndex:
     version: int
     archive_flags: int
     members: tuple[BsaMember, ...]
+
+    @cached_property
+    def by_path(self):
+        return {member.virtual_path: member for member in self.members}
 
 
 def _fingerprint(path: Path) -> tuple[str, int, int]:
@@ -165,6 +170,11 @@ def _get_bsa_index(path: Path) -> BsaIndex:
 
     index = _parse_bsa_index(path)
     with _INDEX_CACHE_LOCK:
+        for old in list(_INDEX_CACHE):
+            if old[0]==key[0] and old!=key:
+                del _INDEX_CACHE[old]
+        while len(_INDEX_CACHE) >= 12:
+            _INDEX_CACHE.pop(next(iter(_INDEX_CACHE)))
         _INDEX_CACHE[key] = index
     return index
 
@@ -180,6 +190,7 @@ def _load_lz4(explicit_path: Optional[Path] = None):
         candidates.append(Path(__file__).resolve().parent / "dlls" / "liblz4.dll")
     except IndexError:
         pass
+    candidates.append(Path(__file__).resolve().parent.parent / "dlls" / "liblz4.dll")
     candidates.extend(["liblz4.dll", "lz4.dll"])
 
     errors: list[str] = []
@@ -294,7 +305,7 @@ class BsaArchive:
 
     def find_member(self, virtual_path: str) -> Optional[BsaMember]:
         if self._by_path is None:
-            self._by_path = {member.virtual_path: member for member in self.members}
+            self._by_path = self.index.by_path
         return self._by_path.get(normalize_virtual_path(virtual_path))
 
     def extract(self, member: BsaMember) -> bytes:
@@ -320,7 +331,9 @@ class BsaArchive:
         expected_size = struct.unpack_from("<I", payload, 0)[0]
         packed = payload[4:]
         if self.index.version == 105:
-            lib = _load_lz4(self._lz4_path)
+            if not hasattr(self, "_lz4"):
+                self._lz4 = _load_lz4(self._lz4_path)
+            lib = self._lz4
             if packed.startswith(b"\x04\x22\x4d\x18"):
                 return _decompress_lz4_frame(packed, expected_size, lib)
             out = ctypes.create_string_buffer(expected_size)
@@ -354,3 +367,7 @@ __all__ = [
     "BsaMember",
     "normalize_virtual_path",
 ]
+
+
+def createPlugins():
+    return []
